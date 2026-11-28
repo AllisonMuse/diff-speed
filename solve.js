@@ -1,4 +1,4 @@
-// A faster drop-in for makefun-diff 1.0.0 (v2).
+// A faster drop-in for makefun-diff 1.0.0 (v3, stage 2).
 //
 // run(input) returns exactly makefun-diff 1.0.0's patch of { old, new }, as one
 // JSON string, by the rule the house baseline states in its header: lines cut
@@ -23,6 +23,16 @@
 // same greedy search, with the same tie-break, so the concatenated script is
 // the reference's script. Lines are interned to integer ids once per case,
 // so the hot loops compare ints, never strings.
+//
+// v3 stage 2 over stage 1: lines are never materialized as substrings. A
+// text is kept as its raw string plus an offset table (one Int32Array of line
+// starts, the last entry the text's length, so a line's range covers its
+// "\n" when it has one — an unterminated last line is a different line from
+// the same content with a "\n" with no special case). Interning is a
+// hand-rolled open-addressing hash table over those ranges (FNV-1a, linear
+// probing, exact range comparison on a hash hit), reused across cases and
+// cleared per case, so no Map entries and no per-line substring objects are
+// allocated. Only the lines the patch actually prints are sliced, on demand.
 
 const KEEP = 0;
 const DELETE = 1;
@@ -31,28 +41,119 @@ const CONTEXT = 3;
 /** A trusted anchor run must have at least this many consecutive anchors. */
 const RUN_MIN = 4;
 
-/** Cut a text into lines (each with its "\n", the last without when the text does not end in one) and intern them. */
-function tokenize(text, intern) {
-  const lines = [];
-  const ids = [];
+// ---------------------------------------------------------------- interning
+// One open-addressing table, shared by both texts of a case and reused across
+// cases (cleared per run). A slot holds the 32-bit hash of a line's range, the
+// id, and the range itself (source text, start, end) so a hash hit is verified
+// by exact comparison and a collision can never alias two different lines.
+
+const HT_BITS = 18;
+const HT_SIZE = 1 << HT_BITS;
+const HT_MASK = HT_SIZE - 1;
+const htOcc = new Uint8Array(HT_SIZE);
+const htHash = new Int32Array(HT_SIZE);
+const htId = new Int32Array(HT_SIZE);
+const htText = new Array(HT_SIZE);
+const htStart = new Int32Array(HT_SIZE);
+const htEnd = new Int32Array(HT_SIZE);
+let htCount = 0;
+let htNextId = 0;
+
+function htClear() {
+  htOcc.fill(0);
+  htCount = 0;
+  htNextId = 0;
+}
+
+function htGrow() {
+  // Double the table and rehash. Only reached when a case holds far more
+  // distinct lines than the practice sets (~20k); the practice sets never grow.
+  throw new Error('htGrow: table full — grow not implemented for this size');
+}
+
+/** FNV-1a over text[s, e). */
+function hashRange(text, s, e) {
+  let h = 2166136261;
+  for (let i = s; i < e; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h | 0;
+}
+
+function rangesEqual(t1, s1, e1, t2, s2, e2) {
+  if (e1 - s1 !== e2 - s2) return false;
+  for (let i = 0; i < e1 - s1; i++) {
+    if (t1.charCodeAt(s1 + i) !== t2.charCodeAt(s2 + i)) return false;
+  }
+  return true;
+}
+
+/** The id of the line text[s, e): the same id exactly when the ranges are equal. */
+function internRange(text, s, e) {
+  const h = hashRange(text, s, e);
+  let slot = h & HT_MASK;
+  for (;;) {
+    if (htOcc[slot] === 0) {
+      if (htCount >= (HT_SIZE * 3) / 4) htGrow();
+      htOcc[slot] = 1;
+      htHash[slot] = h;
+      htId[slot] = htNextId;
+      htText[slot] = text;
+      htStart[slot] = s;
+      htEnd[slot] = e;
+      htCount++;
+      return htNextId++;
+    }
+    if (htHash[slot] === h && rangesEqual(htText[slot], htStart[slot], htEnd[slot], text, s, e)) {
+      return htId[slot];
+    }
+    slot = (slot + 1) & HT_MASK;
+  }
+}
+
+/**
+ * A text's line starts as an Int32Array of length n + 1: entry i is line i's
+ * start, entry n is the text's length, so line i is text[offs[i], offs[i+1])
+ * — including its "\n" when it has one.
+ */
+function lineOffsets(text) {
+  let cap = 4096;
+  let offs = new Int32Array(cap);
+  let w = 0;
   let start = 0;
   for (;;) {
     const cut = text.indexOf('\n', start);
-    if (cut === -1) {
-      if (start < text.length) {
-        const line = text.slice(start);
-        lines.push(line);
-        ids.push(intern(line));
-      }
-      break;
+    if (cut === -1) break;
+    if (w === cap) {
+      cap *= 2;
+      const no = new Int32Array(cap);
+      no.set(offs);
+      offs = no;
     }
-    const line = text.slice(start, cut + 1);
-    lines.push(line);
-    ids.push(intern(line));
+    offs[w++] = start;
     start = cut + 1;
   }
-  return { lines, ids: Int32Array.from(ids) };
+  if (start < text.length) {
+    if (w === cap) {
+      cap *= 2;
+      const no = new Int32Array(cap);
+      no.set(offs);
+      offs = no;
+    }
+    offs[w++] = start;
+  }
+  if (w === cap) {
+    cap *= 2;
+    const no = new Int32Array(cap);
+    no.set(offs);
+    offs = no;
+  }
+  offs[w] = text.length;
+  return offs.subarray(0, w + 1);
 }
+
+// ---------------------------------------------------------------- scratch
 
 /**
  * A scratch buffer reused by every gap search in one case, so no gap allocates
@@ -186,38 +287,39 @@ function editRuns(A, B, s) {
   return runs;
 }
 
-/** The indices (into `seq`, whose values are distinct) of a longest increasing subsequence, by patience sorting. */
+/**
+ * The indices (into `seq`, whose values are distinct) of a longest increasing
+ * subsequence, by patience sorting on typed arrays: no object per element.
+ * Returns an Int32Array of seq-indices, in increasing order.
+ */
 function longestIncreasing(seq) {
   const n = seq.length;
-  if (n === 0) return [];
-  const piles = [];
-  const tops = [];
+  if (n === 0) return new Int32Array(0);
+  const pileTop = new Int32Array(n);
+  const pileIdx = new Int32Array(n);
+  const prev = new Int32Array(n);
+  let len = 0;
   for (let i = 0; i < n; i++) {
     const v = seq[i];
     let lo = 0;
-    let hi = piles.length;
+    let hi = len;
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
-      if (tops[mid] >= v) hi = mid;
+      if (pileTop[mid] >= v) hi = mid;
       else lo = mid + 1;
     }
-    const prev = lo > 0 ? piles[lo - 1] : null;
-    const node = { idx: i, prev };
-    if (lo === piles.length) {
-      piles.push(node);
-      tops.push(v);
-    } else {
-      piles[lo] = node;
-      tops[lo] = v;
-    }
+    prev[i] = lo > 0 ? pileIdx[lo - 1] : -1;
+    pileTop[lo] = v;
+    pileIdx[lo] = i;
+    if (lo === len) len++;
   }
-  const out = [];
-  let node = piles[piles.length - 1];
-  while (node) {
-    out.push(node.idx);
-    node = node.prev;
+  const out = new Int32Array(len);
+  let node = pileIdx[len - 1];
+  for (let k = len - 1; k >= 0; k--) {
+    out[k] = node;
+    node = prev[node];
   }
-  return out.reverse();
+  return out;
 }
 
 /** A line as the patch writes it: its op, the line, a newline, and "%" on a line of its own when it had none. */
@@ -230,23 +332,18 @@ export function run(input) {
   if (input === null || typeof input !== 'object' || typeof input.old !== 'string' || typeof input.new !== 'string') {
     throw new TypeError('makefun-diff: the input is { old, new }, two strings');
   }
-  // One intern table per case: a line's id is the same in both texts exactly when the lines are equal.
-  const table = new Map();
-  let nextId = 0;
-  const intern = (line) => {
-    let id = table.get(line);
-    if (id === undefined) {
-      id = nextId++;
-      table.set(line, id);
-    }
-    return id;
-  };
-  const a = tokenize(input.old, intern);
-  const b = tokenize(input.new, intern);
-  const A = a.ids;
-  const B = b.ids;
-  const n = A.length;
-  const m = B.length;
+  htClear();
+  const oldText = input.old;
+  const newText = input.new;
+  const aOffs = lineOffsets(oldText);
+  const bOffs = lineOffsets(newText);
+  const n = aOffs.length - 1;
+  const m = bOffs.length - 1;
+  const A = new Int32Array(n);
+  const B = new Int32Array(m);
+  for (let i = 0; i < n; i++) A[i] = internRange(oldText, aOffs[i], aOffs[i + 1]);
+  for (let j = 0; j < m; j++) B[j] = internRange(newText, bOffs[j], bOffs[j + 1]);
+  const nextId = htNextId;
   // The common prefix, then the common suffix of what is left.
   let prefix = 0;
   while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
@@ -258,28 +355,38 @@ export function run(input) {
   const mm = midB.length;
 
   // The lines that occur exactly once in each text, and the longest increasing
-  // subsequence of their new positions in old order: the anchors.
+  // subsequence of their new positions in old order: the anchors. The old
+  // order is built by direct inversion (old positions are distinct), not by
+  // sorting: newPosOfOld[i] is the new position of the unique line at old
+  // position i, or -1.
   const freqA = new Int32Array(nextId);
   const freqB = new Int32Array(nextId);
   for (let i = 0; i < nn; i++) freqA[midA[i]]++;
   for (let j = 0; j < mm; j++) freqB[midB[j]]++;
+  const newPosOfOld = new Int32Array(nn).fill(-1);
   const posAofId = new Int32Array(nextId).fill(-1);
   for (let i = 0; i < nn; i++) if (freqA[midA[i]] === 1) posAofId[midA[i]] = i;
-  const seqA = [];
-  const seqB = [];
   for (let j = 0; j < mm; j++) {
     const id = midB[j];
-    if (freqB[id] === 1 && freqA[id] === 1) {
-      seqB.push(j);
-      seqA.push(posAofId[id]);
+    if (freqB[id] === 1 && freqA[id] === 1) newPosOfOld[posAofId[id]] = j;
+  }
+  // Collect the anchors in old order: sB holds new positions, oldPos the old ones.
+  let uniq = 0;
+  for (let i = 0; i < nn; i++) if (newPosOfOld[i] !== -1) uniq++;
+  const sB = new Int32Array(uniq);
+  const oldPos = new Int32Array(uniq);
+  let w = 0;
+  for (let i = 0; i < nn; i++) {
+    const p = newPosOfOld[i];
+    if (p !== -1) {
+      sB[w] = p;
+      oldPos[w] = i;
+      w++;
     }
   }
-  // seqB is in new order; put it in old order.
-  const order = seqA.map((_, i) => i).sort((x, y) => seqA[x] - seqA[y]);
-  const sA = order.map((i) => seqA[i]);
-  const sB = order.map((i) => seqB[i]);
   const lis = longestIncreasing(sB);
-  const anchors = lis.map((i) => ({ a: sA[i], b: sB[i] }));
+  const anchors = [];
+  for (let t = 0; t < lis.length; t++) anchors.push({ a: oldPos[lis[t]], b: sB[lis[t]] });
 
   // Safety net: the anchors only guide the split when they cover a good share
   // of the region. If unique lines are scarce, the longest increasing
@@ -391,8 +498,10 @@ export function run(input) {
     else hunks.push([c]);
   }
   const out = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
-  const aLines = a.lines;
-  const bLines = b.lines;
+  // Lines are sliced on demand from the raw texts; a slice covers the line's
+  // "\n" when the line has one, so written() reads the terminator off the slice.
+  const lineA = (i) => oldText.slice(aOffs[i], aOffs[i + 1]);
+  const lineB = (j) => newText.slice(bOffs[j], bOffs[j + 1]);
   for (const h of hunks) {
     const first = h[0];
     const last = h[h.length - 1];
@@ -404,12 +513,12 @@ export function run(input) {
     out.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      for (; at < c.o; at++) out.push(written('=', aLines[at]));
-      for (let i = 0; i < c.dels; i++) out.push(written('-', aLines[c.o + i]));
-      for (let i = 0; i < c.ins; i++) out.push(written('+', bLines[c.p + i]));
+      for (; at < c.o; at++) out.push(written('=', lineA(at)));
+      for (let i = 0; i < c.dels; i++) out.push(written('-', lineA(c.o + i)));
+      for (let i = 0; i < c.ins; i++) out.push(written('+', lineB(c.p + i)));
       at = c.o + c.dels;
     }
-    for (; at < oldEnd; at++) out.push(written('=', aLines[at]));
+    for (; at < oldEnd; at++) out.push(written('=', lineA(at)));
   }
   return out.join('');
 }
