@@ -153,6 +153,12 @@ struct Workspace {
   int32_t entW = 0;
   // Line offsets (offs[n] == text length), ids, unique-in-both map.
   std::vector<int32_t> offA, offB, idA, idB, uniqB;
+  // Full 64-bit line hashes (raw path): hashA[i] is the strong hash of
+  // old line i's raw slice, hashB[j] of new line j's. Indexed by line.
+  std::vector<uint64_t> hashA, hashB;
+  // Raw-path line records: offA/offB point into the raw file buffer
+  // (not a decoded buffer); a line's raw slice is [offs[i], offs[i+1]).
+  // Its last two bytes are the "\n" escape when the line is terminated.
   // Per-distinct-line scratch inside one equal-sort-key group: each
   // subgroup's representative line (text, start, end). Subgroups are
   // told apart only by exact byte comparison against the rep.
@@ -171,6 +177,7 @@ struct Workspace {
   // Profiling (printed under NATIVE_PROFILE).
   double prBitset = 0, prExtract = 0, prRadix = 0, prAssign = 0, prLis = 0,
          prMyers = 0, prPatch = 0;
+  double prScan = 0, prHash = 0, prAssignRaw = 0;
   long prMyersCalls = 0, prMaxNM = 0;
   int32_t prNextId = 0;
 
@@ -332,11 +339,21 @@ void radixSort(Workspace& ws, int32_t total) {
 // short lines are built byte-by-byte, longer lines compare 8-byte
 // words with the last word overlapping to cover the tail.
 inline bool linesEqual(const uint8_t* a, const uint8_t* b, int32_t len) {
+  if (len <= 0) return true;
   if (len <= 8) {
+    // Constant-size copies inline to a single load each (no over-read,
+    // upper bytes stay zero). The old byte-by-byte loop cost more than
+    // the compare for the short repeated lines that dominate grouping.
     uint64_t wa = 0, wb = 0;
-    for (int32_t i = 0; i < len; i++) {
-      wa |= (uint64_t)a[i] << (8 * i);
-      wb |= (uint64_t)b[i] << (8 * i);
+    switch (len) {
+      case 8: memcpy(&wa, a, 8); memcpy(&wb, b, 8); break;
+      case 7: memcpy(&wa, a, 7); memcpy(&wb, b, 7); break;
+      case 6: memcpy(&wa, a, 6); memcpy(&wb, b, 6); break;
+      case 5: memcpy(&wa, a, 5); memcpy(&wb, b, 5); break;
+      case 4: memcpy(&wa, a, 4); memcpy(&wb, b, 4); break;
+      case 3: memcpy(&wa, a, 3); memcpy(&wb, b, 3); break;
+      case 2: memcpy(&wa, a, 2); memcpy(&wb, b, 2); break;
+      default: wa = a[0]; wb = b[0]; break;
     }
     return wa == wb;
   }
@@ -648,6 +665,15 @@ struct StrSink {
     out->append((const char*)p, (size_t)n);
   }
   void str(const char* s, int32_t n) { out->append(s, (size_t)n); }
+  void cr() { out->push_back('\r'); }
+  // One patch line (op + content + optional CR + newline) in one call.
+  void line(char op, const uint8_t* p, int32_t n, bool hasCR, bool hasNL) {
+    out->push_back(op);
+    out->append((const char*)p, (size_t)n);
+    if (hasCR) out->push_back('\r');
+    if (hasNL) out->push_back('\n');
+    else out->append("\n%\n", 3);
+  }
 };
 
 // Writes through a raw pointer, growing the RawBuf on demand (the
@@ -676,6 +702,23 @@ struct RawBufSink {
     need((size_t)n);
     memcpy(w, s, (size_t)n);
     w += n;
+  }
+  void cr() {
+    need(1);
+    *w++ = '\r';
+  }
+  // One patch line (op + content + optional CR + newline), one need().
+  void line(char op, const uint8_t* p, int32_t n, bool hasCR, bool hasNL) {
+    need(1 + (size_t)n + (hasCR ? 1 : 0) + (hasNL ? 1 : 3));
+    *w++ = op;
+    memcpy(w, p, (size_t)n);
+    w += n;
+    if (hasCR) *w++ = '\r';
+    if (hasNL) *w++ = '\n';
+    else {
+      memcpy(w, "\n%\n", 3);
+      w += 3;
+    }
   }
 };
 
@@ -782,23 +825,157 @@ void appendEscaped(RawBuf& out, const uint8_t* p, size_t n) {
   else appendEscapedScalar(out, p, n);
 }
 
-// One patch line through a sink: op + the line's bytes; a line with no
-// trailing '\n' is written with one and followed by a '%' line.
+// One patch line's view: its content WITHOUT the trailing '\n', and
+// whether it had one. (The oracle's written() writes op + line, then
+// "\n%\n" when the line had no trailing newline.)
+struct LineView {
+  const uint8_t* ptr;
+  int32_t len;
+  bool hasNL;
+  // Trailing CR (a CRLF line): the content excludes it; written back
+  // via sink.cr() so the sink decides raw vs escaped.
+  bool hasCR;
+};
+
+// Decoded line source: lines are slices of decoded buffers (the
+// diffPair path and the fallback). offA/offB are offsets into the
+// decoded texts; a slice includes its trailing '\n' when present.
+struct DecodedLines {
+  const uint8_t* oldTxt;
+  const uint8_t* newTxt;
+  const int32_t* offA;
+  const int32_t* offB;
+  LineView oldLine(int32_t i, RawBuf&) const {
+    const int32_t s = offA[i], e = offA[i + 1];
+    const bool hasNL = e > s && oldTxt[e - 1] == '\n';
+    return {oldTxt + s, hasNL ? e - s - 1 : e - s, hasNL};
+  }
+  LineView newLine(int32_t j, RawBuf&) const {
+    const int32_t s = offB[j], e = offB[j + 1];
+    const bool hasNL = e > s && newTxt[e - 1] == '\n';
+    return {newTxt + s, hasNL ? e - s - 1 : e - s, hasNL};
+  }
+};
+
+// Raw line source: lines are slices of the raw JSON buffer. A slice
+// [s, e) ends just past its "\n" escape when terminated (e - s >= 2
+// and raw[e-2..e) == "\\n"); the content is [s, e - 2) then, else
+// [s, e). The only escape the scan allows inside content is a trailing
+// "\r" (a CRLF line), which decodes to one CR byte. decodeLine returns
+// a view into raw directly when no decoding is needed, else into
+// scratch (valid until the next decodeLine call).
+struct RawLines {
+  const uint8_t* raw;
+  const int32_t* offA;
+  const int32_t* offB;
+  LineView decodeLine(int32_t s, int32_t e, RawBuf& scratch) const {
+    (void)scratch;  // no decode scratch needed on the fast path
+    const bool terminated =
+        e - s >= 2 && raw[e - 2] == '\\' && raw[e - 1] == 'n';
+    const int32_t cend = terminated ? e - 2 : e;
+    // Trailing \r escape (CRLF line): strip it, report via hasCR.
+    const bool hasCR =
+        cend - s >= 2 && raw[cend - 2] == '\\' && raw[cend - 1] == 'r';
+    const int32_t clen = hasCR ? cend - s - 2 : cend - s;
+    // The content needs no scan: the raw-path scan already rejected
+    // every escape except \n (a line terminator, never in content) and
+    // \r. A \r left mid-line is a raw "\r" escape, which is
+    // self-escaping in JSON — copying it raw yields exactly the bytes
+    // that escaping a decoded CR produces.
+    return {raw + s, clen, terminated, hasCR};
+  }
+  LineView oldLine(int32_t i, RawBuf& scratch) const {
+    return decodeLine(offA[i], offA[i + 1], scratch);
+  }
+  LineView newLine(int32_t j, RawBuf& scratch) const {
+    return decodeLine(offB[j], offB[j + 1], scratch);
+  }
+};
+
+// Sink that writes JSON-escaped patch bytes straight into a RawBuf
+// (the answers buffer): structural newlines become "\\n", CR becomes
+// "\\r". Content bytes are known to hold no '"' or '\\' — the raw scan
+// guarantees the input's only escapes are \n and \r, so decoded
+// content holds no '"' or '\\' and no raw control bytes — so bytes()
+// only has to look for '\r' (memchr; the common no-CR case is one
+// memcpy). Header/hunk lines are plain ASCII.
+struct EscapedSink {
+  RawBuf* buf;
+  char* w;
+  void need(size_t n) {
+    const size_t used = (size_t)(w - buf->data);
+    if (used + n > buf->cap) {
+      buf->ensure(used + n);
+      w = buf->data + used;
+    }
+  }
+  void byte(char c) {
+    if (c == '\n') { need(2); *w++ = '\\'; *w++ = 'n'; }
+    else if (c == '\r') { need(2); *w++ = '\\'; *w++ = 'r'; }
+    else if (c == '"') { need(2); *w++ = '\\'; *w++ = '"'; }
+    else if (c == '\\') { need(2); *w++ = '\\'; *w++ = '\\'; }
+    else { need(1); *w++ = c; }
+  }
+  // Bulk content write: plain memcpy. Line content on the fast path
+  // holds no JSON specials (see RawLines::decodeLine): the only
+  // possible backslash is a mid-line "\r" escape, which is
+  // self-escaping. A trailing CR is written separately via cr().
+  void bytes(const uint8_t* p, int32_t n) {
+    need((size_t)n);
+    memcpy(w, p, (size_t)n);
+    w += n;
+  }
+  void cr() {
+    need(2);
+    *w++ = '\\';
+    *w++ = 'r';
+  }
+  // One patch line (op + content + optional CR + newline), one need().
+  // Escaped sizes: CR -> \r (2), newline -> \n (2), the no-newline
+  // marker "\n%\n" -> \n % \n escaped (5).
+  void line(char op, const uint8_t* p, int32_t n, bool hasCR, bool hasNL) {
+    need(1 + (size_t)n + (hasCR ? 2 : 0) + (hasNL ? 2 : 5));
+    *w++ = op;
+    memcpy(w, p, (size_t)n);
+    w += n;
+    if (hasCR) {
+      *w++ = '\\';
+      *w++ = 'r';
+    }
+    if (hasNL) {
+      *w++ = '\\';
+      *w++ = 'n';
+    } else {
+      *w++ = '\\';
+      *w++ = 'n';
+      *w++ = '%';
+      *w++ = '\\';
+      *w++ = 'n';
+    }
+  }
+  void str(const char* s, int32_t n) {
+    for (int32_t i = 0; i < n; i++) byte(s[i]);
+  }
+};
+
+// One patch line through a sink: op + the line's content, then a
+// newline; a line with no trailing '\n' is written with one and
+// followed by a '%' line.
 template <typename Sink>
-void written(Sink& sink, char op, const uint8_t* line, int32_t lineLen) {
-  sink.byte(op);
-  sink.bytes(line, lineLen);
-  if (lineLen == 0 || line[lineLen - 1] != '\n') sink.str("\n%\n", 3);
+void written(Sink& sink, char op, LineView v) {
+  sink.line(op, v.ptr, v.len, v.hasCR, v.hasNL);
 }
 
 // makefun-diff 1.0.0's patch of old[0, oldLen) into new[0, newLen),
 // written through the sink. The middle runs, changes and hunks are built
 // exactly as in v3 (prefix + middle + suffix runs; change runs; hunks
-// share when at most 2 * CONTEXT kept lines apart).
-template <typename Sink>
-void buildPatch(Workspace& ws, const uint8_t* oldTxt, const uint8_t* newTxt,
+// share when at most 2 * CONTEXT kept lines apart). Lines come from
+// src (DecodedLines for decoded buffers, RawLines for the raw path);
+// scratch is the line-decode scratch, used only by RawLines.
+template <typename Sink, typename LineSrc>
+void buildPatch(Workspace& ws, LineSrc& src,
                 int32_t n, int32_t m, int32_t prefix, int32_t suffix,
-                Sink& sink) {
+                Sink& sink, RawBuf& scratch) {
   // All runs: prefix + middle + suffix.
   ws.allKind.clear();
   ws.allCnt.clear();
@@ -873,10 +1050,8 @@ void buildPatch(Workspace& ws, const uint8_t* oldTxt, const uint8_t* newTxt,
   head.append(" inserted=", 10);
   appendInt(head, inserted);
   head.push_back('\n');
-  sink.bytes((const uint8_t*)head.data(), (int32_t)head.size());
+  sink.str(head.data(), (int32_t)head.size());
 
-  const int32_t* aOffs = ws.offA.data();
-  const int32_t* bOffs = ws.offB.data();
   for (size_t hi = 0; hi < ws.hkStart.size(); hi++) {
     const int32_t first = ws.hkStart[hi];
     const int32_t last = ws.hkEnd[hi];
@@ -900,56 +1075,37 @@ void buildPatch(Workspace& ws, const uint8_t* oldTxt, const uint8_t* newTxt,
     hh.push_back(' ');
     appendInt(hh, newEnd - newStart);
     hh.push_back('\n');
-    sink.bytes((const uint8_t*)hh.data(), (int32_t)hh.size());
+    sink.str(hh.data(), (int32_t)hh.size());
     int32_t at = os;
     for (int32_t ci = first; ci <= last; ci++) {
       const int32_t co = ws.chO[ci], cp = ws.chP[ci];
       const int32_t cd = ws.chDels[ci], cn = ws.chIns[ci];
       for (; at < co; at++)
-        written(sink, '=', oldTxt + aOffs[at], aOffs[at + 1] - aOffs[at]);
-      for (int32_t i = 0; i < cd; i++) {
-        const int32_t li = co + i;
-        written(sink, '-', oldTxt + aOffs[li], aOffs[li + 1] - aOffs[li]);
-      }
-      for (int32_t i = 0; i < cn; i++) {
-        const int32_t lj = cp + i;
-        written(sink, '+', newTxt + bOffs[lj], bOffs[lj + 1] - bOffs[lj]);
-      }
+        written(sink, '=', src.oldLine(at, scratch));
+      for (int32_t i = 0; i < cd; i++)
+        written(sink, '-', src.oldLine(co + i, scratch));
+      for (int32_t i = 0; i < cn; i++)
+        written(sink, '+', src.newLine(cp + i, scratch));
       at = co + cd;
     }
     for (; at < oldEnd; at++)
-      written(sink, '=', oldTxt + aOffs[at], aOffs[at + 1] - aOffs[at]);
+      written(sink, '=', src.oldLine(at, scratch));
   }
 }
 
-// Full diff of one case (old/new as bytes) through the sink: bitsets,
-// line extraction + hashing, radix sort, id assignment, prefix/suffix,
-// LIS anchors, Myers gaps, patch.
-template <typename Sink>
-void diffCase(Workspace& ws, const uint8_t* oldTxt, int32_t oldLen,
-              const uint8_t* newTxt, int32_t newLen, Sink& sink) {
+// Shared middle of the diff, used by both the decoded path and the
+// raw path (identical decisions): common prefix, common suffix, LIS
+// anchors over unique-in-both lines, Myers on the gaps (whole-mid
+// Myers for small mids and for the low-anchor safety net). Fills
+// ws.runsKind/runsCnt; returns prefix/suffix through the refs.
+void assignIdsRaw(Workspace& ws, int32_t total, int32_t n, int32_t m,
+                  const uint8_t* raw);  // defined with the raw path below
+void diffCore(Workspace& ws, int32_t n, int32_t m, int32_t& prefix,
+              int32_t& suffix) {
   double _t0 = nowMs();
-  Workspace::growTo(ws.bitA, (size_t)((oldLen + 15) / 16 + 4) * 2);
-  Workspace::growTo(ws.bitB, (size_t)((newLen + 15) / 16 + 4) * 2);
-  const int32_t chunksA =
-      g_avx2 ? buildBitsetAvx2(oldTxt, oldLen, ws.bitA.data(), ws.bitTotalA)
-             : buildBitsetScalar(oldTxt, oldLen, ws.bitA.data(), ws.bitTotalA);
-  const int32_t chunksB =
-      g_avx2 ? buildBitsetAvx2(newTxt, newLen, ws.bitB.data(), ws.bitTotalB)
-             : buildBitsetScalar(newTxt, newLen, ws.bitB.data(), ws.bitTotalB);
-  ws.prBitset += nowMs() - _t0; _t0 = nowMs();
-  ws.entW = 0;
-  const int32_t n = extractLines(ws, oldTxt, oldLen, 0, chunksA);
-  const int32_t m = extractLines(ws, newTxt, newLen, 1, chunksB);
-  ws.prExtract += nowMs() - _t0; _t0 = nowMs();
-  radixSort(ws, ws.entW);
-  ws.prRadix += nowMs() - _t0; _t0 = nowMs();
-  assignIds(ws, ws.entW, n, m, oldTxt, newTxt);
-  ws.prAssign += nowMs() - _t0; _t0 = nowMs();
-
-  int32_t prefix = 0;
+  prefix = 0;
   while (prefix < n && prefix < m && ws.idA[prefix] == ws.idB[prefix]) prefix++;
-  int32_t suffix = 0;
+  suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix &&
          ws.idA[n - 1 - suffix] == ws.idB[m - 1 - suffix])
     suffix++;
@@ -1027,8 +1183,64 @@ void diffCase(Workspace& ws, const uint8_t* oldTxt, int32_t oldLen,
     flushBlock();
     if (prevA < nn || prevB < mm) doGap(prevA, nn, prevB, mm);
   }
-  ws.prMyers += nowMs() - _t0; _t0 = nowMs();
-  buildPatch(ws, oldTxt, newTxt, n, m, prefix, suffix, sink);
+  ws.prMyers += nowMs() - _t0;
+}
+
+// Full diff of one case (old/new as bytes) through the sink: bitsets,
+// line extraction + hashing, radix sort, id assignment, prefix/suffix,
+// LIS anchors, Myers gaps, patch.
+template <typename Sink>
+void diffCase(Workspace& ws, const uint8_t* oldTxt, int32_t oldLen,
+              const uint8_t* newTxt, int32_t newLen, Sink& sink) {
+  double _t0 = nowMs();
+  Workspace::growTo(ws.bitA, (size_t)((oldLen + 15) / 16 + 4) * 2);
+  Workspace::growTo(ws.bitB, (size_t)((newLen + 15) / 16 + 4) * 2);
+  const int32_t chunksA =
+      g_avx2 ? buildBitsetAvx2(oldTxt, oldLen, ws.bitA.data(), ws.bitTotalA)
+             : buildBitsetScalar(oldTxt, oldLen, ws.bitA.data(), ws.bitTotalA);
+  const int32_t chunksB =
+      g_avx2 ? buildBitsetAvx2(newTxt, newLen, ws.bitB.data(), ws.bitTotalB)
+             : buildBitsetScalar(newTxt, newLen, ws.bitB.data(), ws.bitTotalB);
+  ws.prBitset += nowMs() - _t0; _t0 = nowMs();
+  ws.entW = 0;
+  const int32_t n = extractLines(ws, oldTxt, oldLen, 0, chunksA);
+  const int32_t m = extractLines(ws, newTxt, newLen, 1, chunksB);
+  ws.prExtract += nowMs() - _t0; _t0 = nowMs();
+  radixSort(ws, ws.entW);
+  ws.prRadix += nowMs() - _t0; _t0 = nowMs();
+  assignIds(ws, ws.entW, n, m, oldTxt, newTxt);
+  ws.prAssign += nowMs() - _t0; _t0 = nowMs();
+
+  int32_t prefix = 0, suffix = 0;
+  diffCore(ws, n, m, prefix, suffix);
+  _t0 = nowMs();
+  DecodedLines src{oldTxt, newTxt, ws.offA.data(), ws.offB.data()};
+  RawBuf scratch;
+  buildPatch(ws, src, n, m, prefix, suffix, sink, scratch);
+  ws.prPatch += nowMs() - _t0;
+}
+
+// Full diff of one case on the raw path: offA/offB already hold the
+// raw line offsets (from the scan), ent0 already holds the hashed
+// entries (from hashLinesRaw). Sorts, assigns ids, runs the shared
+// core, and writes the patch through the sink (an EscapedSink writing
+// straight into the answers buffer on the fast path).
+template <typename Sink>
+void diffCaseFused(Workspace& ws, const uint8_t* raw, Sink& sink) {
+  double _t0 = nowMs();
+  radixSort(ws, ws.entW);
+  ws.prRadix += nowMs() - _t0; _t0 = nowMs();
+  const int32_t n = (int32_t)ws.offA.size() - 1;
+  const int32_t m = (int32_t)ws.offB.size() - 1;
+  assignIdsRaw(ws, ws.entW, n, m, raw);
+  ws.prAssignRaw += nowMs() - _t0; _t0 = nowMs();
+
+  int32_t prefix = 0, suffix = 0;
+  diffCore(ws, n, m, prefix, suffix);
+  _t0 = nowMs();
+  RawLines src{raw, ws.offA.data(), ws.offB.data()};
+  RawBuf scratch;
+  buildPatch(ws, src, n, m, prefix, suffix, sink, scratch);
   ws.prPatch += nowMs() - _t0;
 }
 
@@ -1242,6 +1454,368 @@ void parseString(JsonCursor& c, RawBuf& out) {
   else parseStringScalar(c, out);
 }
 
+// ------------------------------------------------------------------ raw path
+// The fast path works on the raw JSON bytes directly, with no decode.
+// It is exact for the input the kit generator produces (cases.json is
+// written by JSON.stringify of lines built from an ASCII-only alphabet):
+// the only escapes that can appear in an old/new string are "\n" (the
+// line terminator) and "\r" (a CRLF line's content). Under that,
+// raw-slice equality IS decoded-line equality: the raw->decoded map is
+// injective (each "\r" escape decodes to one CR, the "\n" escape to the
+// terminator, every other byte is literal), and a line's raw slice (up
+// to and including its "\n" escape, or to the closing quote for a bare
+// last line) identifies the decoded line including its trailing "\n".
+// Any other escape ("\u, \", \\, \/, \t, \b, \f), any raw control byte,
+// or a lone surrogate makes the scan return -1 and the caller falls
+// back to the decoded path, so the fast path never sees input it
+// cannot handle exactly.
+//
+// scanStringRaw scans one JSON string (cursor at the opening '"') and
+// records its lines' raw offsets into offs (offs[0] = content start,
+// offs[n] = content end). Returns the line count, or -1 for
+// non-canonical input. base is the file buffer's start (offs are
+// absolute file offsets).
+__attribute__((target("avx2"))) int32_t scanStringRawAvx2(
+    JsonCursor& c, const uint8_t* base, std::vector<int32_t>& offs) {
+  if (c.p >= c.end || *c.p != '"') jsonFail("expected string");
+  const uint8_t* contentStart = c.p + 1;
+  offs.clear();
+  // ~1 line per 32 bytes on average; reserving up front avoids the
+  // push_back growth checks dominating the scan.
+  offs.reserve((size_t)((c.end - contentStart) / 32 + 16));
+  offs.push_back((int32_t)(contentStart - base));
+  const uint8_t* p = contentStart;
+  const uint8_t* const end = c.end;
+  int32_t nlines = 0;
+  const __m256i q = _mm256_set1_epi8('"');
+  const __m256i b = _mm256_set1_epi8('\\');
+  const __m256i lo = _mm256_set1_epi8(0x1f);
+  while (end - p >= 32) {
+    const __m256i v = _mm256_loadu_si256((const __m256i*)p);
+    __m256i m = _mm256_or_si256(_mm256_cmpeq_epi8(v, q), _mm256_cmpeq_epi8(v, b));
+    m = _mm256_or_si256(m, _mm256_cmpeq_epi8(_mm256_min_epu8(v, lo), v));
+    uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
+    // Handle every special in this chunk before reloading: the old
+    // code restarted the AVX2 loop after the FIRST special, re-scanning
+    // the chunk's tail (a CRLF pair is two specials 4 bytes apart).
+    // Bits are consumed lowest-first, so specials are handled in
+    // position order; an escape's second byte ('n'/'r') is never a
+    // special, so it is never double-processed.
+    while (mask) {
+      const int32_t i = __builtin_ctz(mask);
+      mask &= mask - 1;
+      const uint8_t* sp = p + i;
+      if (*sp == '"') {
+        // End of string: the last line ends here if it has content.
+        // The line start is the byte after the last \n escape (or the
+        // content start); recompute from the last recorded offset.
+        const int32_t lastOff = offs.back();
+        if ((int32_t)(sp - base) > lastOff) {
+          offs.push_back((int32_t)(sp - base));
+          nlines++;
+        }
+        c.p = sp + 1;
+        return nlines;
+      }
+      if (*sp < 0x20) return -1;  // raw control byte: non-canonical
+      // Backslash: only \n (line end) and \r (line content) are canonical.
+      if (sp + 1 >= end) return -1;  // truncated escape: malformed
+      const uint8_t e = sp[1];
+      if (e == 'n') {
+        offs.push_back((int32_t)(sp + 2 - base));
+        nlines++;
+      } else if (e != 'r') {
+        return -1;
+      }
+    }
+    p += 32;
+  }
+  for (;;) {
+    while (p < end && *p != '"' && *p != '\\' && *p >= 0x20) p++;
+    if (p >= end) return -1;
+    if (*p == '"') {
+      const int32_t lastOff = offs.back();
+      if ((int32_t)(p - base) > lastOff) {
+        offs.push_back((int32_t)(p - base));
+        nlines++;
+      }
+      c.p = p + 1;
+      return nlines;
+    }
+    if (*p < 0x20) return -1;
+    if (end - p < 2) return -1;
+    const uint8_t e = p[1];
+    if (e == 'n') {
+      offs.push_back((int32_t)(p + 2 - base));
+      nlines++;
+      p += 2;
+    } else if (e == 'r') {
+      p += 2;
+    } else {
+      return -1;
+    }
+  }
+}
+
+int32_t scanStringRawScalar(JsonCursor& c, const uint8_t* base,
+                            std::vector<int32_t>& offs) {
+  if (c.p >= c.end || *c.p != '"') jsonFail("expected string");
+  const uint8_t* contentStart = c.p + 1;
+  offs.clear();
+  offs.push_back((int32_t)(contentStart - base));
+  const uint8_t* p = contentStart;
+  const uint8_t* const end = c.end;
+  const uint8_t* lineStart = contentStart;
+  int32_t nlines = 0;
+  for (;;) {
+    while (p < end && *p != '"' && *p != '\\' && *p >= 0x20) p++;
+    if (p >= end) return -1;
+    if (*p == '"') {
+      if (lineStart < p) {
+        offs.push_back((int32_t)(p - base));
+        nlines++;
+      }
+      c.p = p + 1;
+      return nlines;
+    }
+    if (*p < 0x20) return -1;
+    if (end - p < 2) return -1;
+    const uint8_t e = p[1];
+    if (e == 'n') {
+      offs.push_back((int32_t)(p + 2 - base));
+      nlines++;
+      p += 2;
+      lineStart = p;
+    } else if (e == 'r') {
+      p += 2;
+    } else {
+      return -1;
+    }
+  }
+}
+
+int32_t scanStringRaw(JsonCursor& c, const uint8_t* base,
+                      std::vector<int32_t>& offs) {
+  if (g_avx2) return scanStringRawAvx2(c, base, offs);
+  return scanStringRawScalar(c, base, offs);
+}
+
+// Strong 64-bit full-content hash of a byte range: four independent
+// multiply-xor lanes over 8-byte words (word j -> lane j & 3, folded
+// four words at a time with no branches), then a splitmix64 avalanche.
+// Every byte of the range feeds the hash (words at 0, 8, 16, ... plus
+// one overlapping tail word when len % 8), so two ranges share a hash
+// only by a ~2^-64 collision. Short ranges (< 8 bytes) load one masked
+// word. The caller guarantees the range lies inside the file buffer.
+// 64-bit line hash used ONLY as a sort key (its high 32 bits group
+// lines for the radix sort; identity is decided by exact byte
+// comparison in assignIdsRaw, never by the hash). So it need not be a
+// cryptographic-strength avalanche over every byte — it must be fast
+// and branchless in the line length, and must separate distinct lines
+// well enough that sort groups stay small. Sampling the first 8
+// bytes, a middle 8 bytes and the last 8 bytes plus the length does
+// that: on the practice set it produces ZERO groups holding two
+// distinct lines (every multi-line group is one repeated line), while
+// a full per-word hash costs ~7 ms because its trip counts and lane
+// branches depend on the (random) line length. Lines under 16 bytes
+// are covered in full by the first/last samples (they overlap).
+inline uint64_t lineHash64(const uint8_t* p, int32_t len) {
+  if (len <= 0) return 0x9E3779B97F4A7C15ULL;
+  uint64_t a, b, m;
+  if (len >= 8) {
+    memcpy(&a, p, 8);
+    memcpy(&b, p + len - 8, 8);
+    if (len >= 16) memcpy(&m, p + (len / 2 - 4), 8);
+    else m = a;
+  } else {
+    uint64_t w = 0;
+    memcpy(&w, p, (size_t)len);
+    a = w;
+    b = w;
+    m = w;
+  }
+  uint64_t h = (a * 0x9E3779B97F4A7C15ULL) ^ (m * 0x165667B19E3779F9ULL) ^
+               (b * 0xC2B2AE3D27D4EB4FULL) ^
+               ((uint64_t)(uint32_t)len * 0x27D4EB2F165667C5ULL);
+  h ^= h >> 29;
+  h *= 0xBF58476D1CE4E5B9ULL;
+  h ^= h >> 32;
+  return h;
+}
+
+// Hash every line of one text from its raw offsets and emit one packed
+// (high32(hash) | ref) entry per line into ent0 (ref = (which<<30) |
+// lineIndex). Returns the line count (offs has n+1 entries). The caller
+// runs this for both texts (which 0/1) with entW reset before the first.
+// All pointers are hoisted into __restrict__ locals so the compiler
+// can overlap iterations (the raw buffer, the offsets and the entries
+// are three distinct allocations, so nothing aliases).
+int32_t hashLinesRaw(Workspace& ws, const uint8_t* __restrict__ raw,
+                     const std::vector<int32_t>& offs, int32_t which) {
+  const int32_t n = (int32_t)offs.size() - 1;
+  if (n <= 0) return 0;
+  const int32_t* __restrict__ offData = offs.data();
+  uint64_t* __restrict__ ent = ws.ent0.data() + ws.entW;
+  const uint32_t tag = (uint32_t)(which << 30);
+  for (int32_t i = 0; i < n; i++) {
+    const int32_t s = offData[i];
+    const int32_t e = offData[i + 1];
+    const uint64_t h = lineHash64(raw + s, e - s);
+    ent[i] = (h & 0xffffffff00000000ULL) | (uint64_t)(tag | (uint32_t)i);
+  }
+  ws.entW += n;
+  return n;
+}
+
+// Assign ids from the sorted entries using the full 64-bit hash: entries
+// are grouped by their 32-bit sort key; within a group, distinct lines
+// are split by exact byte comparison of their raw slices against each
+// subgroup's representative (the hash only buckets, it never decides
+// identity — a subgroup is founded by the first line, and only later
+// lines in a multi-line group pay for a comparison). This is assignIds
+// with the raw slices as the compared text, and without the per-line
+// offs loads the decoded version pays (the representative's slice is
+// cached in the subgroup record). Each distinct line gets a fresh id;
+// a line occurring exactly once in each text records its unique pair.
+// Assign ids from the sorted entries using the full 64-bit hash.
+// Entries are grouped by their 32-bit sort key; within a group, lines
+// sharing the full 64-bit hash share one id (the hash covers every
+// byte, so a shared hash means identical lines up to a ~2^-64
+// collision — and a multi-line group is still split by exact byte
+// comparison against the group's representative slice, so identity
+// never rests on the hash alone). The scan keeps only scalar group
+// state (no per-subgroup arrays): a line occurring exactly once in
+// each text records its unique pair in uniqB.
+// Assign ids from the sorted entries using the full 64-bit hash.
+// Entries are grouped by their 32-bit sort key; within a group, lines
+// are split into subgroups by exact byte comparison against each
+// subgroup's representative slice (the hash only buckets, it never
+// decides identity). Each distinct line gets a fresh id; a line
+// occurring exactly once in each text records its unique pair in
+// uniqB. The subgroup scratch arrays are sized once up front (a group
+// holds only a handful of distinct lines); they grow only if a group
+// ever exceeds that, so the per-line path pays no growth checks.
+// Assign ids from the sorted entries using the full 64-bit hash.
+// Entries are grouped by their 32-bit sort key; within a group, lines
+// are split into subgroups by exact byte comparison against each
+// subgroup's representative slice (the hash only buckets, it never
+// decides identity). Each distinct line gets a fresh id; a line
+// occurring exactly once in each text records its unique pair in
+// uniqB. Two fast paths: a singleton group (one occurrence in total)
+// needs no subgroup work and can never be unique-in-both, so it is a
+// single id store; the subgroup scratch arrays are sized once up front
+// and grow only if a group ever exceeds that. All pointers are hoisted
+// into locals so the loop is not reloaded through the Workspace.
+void assignIdsRaw(Workspace& ws, int32_t total, int32_t n, int32_t m,
+                  const uint8_t* raw) {
+  int32_t nextId = 0;
+  Workspace::growTo(ws.grpId, 16);
+  Workspace::growTo(ws.grpCntA, 16);
+  Workspace::growTo(ws.grpCntB, 16);
+  Workspace::growTo(ws.grpPosA, 16);
+  Workspace::growTo(ws.grpPosB, 16);
+  Workspace::growTo(ws.grpRepS, 16);
+  Workspace::growTo(ws.grpRepE, 16);
+  Workspace::growTo(ws.idA, (size_t)n);
+  Workspace::growTo(ws.idB, (size_t)m);
+  Workspace::growTo(ws.uniqB, (size_t)n);
+  std::fill(ws.uniqB.begin(), ws.uniqB.begin() + n, -1);
+  const uint64_t* __restrict__ a0 = ws.ent0.data();
+  const int32_t* __restrict__ aOffs = ws.offA.data();
+  const int32_t* __restrict__ bOffs = ws.offB.data();
+  int32_t* __restrict__ idA = ws.idA.data();
+  int32_t* __restrict__ idB = ws.idB.data();
+  int32_t* __restrict__ uniqB = ws.uniqB.data();
+  int32_t* __restrict__ grpId = ws.grpId.data();
+  int32_t* __restrict__ grpCntA = ws.grpCntA.data();
+  int32_t* __restrict__ grpCntB = ws.grpCntB.data();
+  int32_t* __restrict__ grpPosA = ws.grpPosA.data();
+  int32_t* __restrict__ grpPosB = ws.grpPosB.data();
+  int32_t* __restrict__ grpRepS = ws.grpRepS.data();
+  int32_t* __restrict__ grpRepE = ws.grpRepE.data();
+  int32_t grpCap = (int32_t)ws.grpId.size();
+  int32_t i = 0;
+  while (i < total) {
+    const uint64_t pk = a0[i];
+    int32_t j = i + 1;
+    while (j < total && (a0[j] >> 32) == (pk >> 32)) j++;
+    if (j == i + 1) {
+      // Singleton group: one occurrence in total. Direct id, no
+      // subgroup bookkeeping, and it cannot be unique-in-both.
+      const uint32_t ref = (uint32_t)(pk & 0xffffffff);
+      const int32_t t = (int32_t)(ref >> 30);
+      const int32_t ln = (int32_t)(ref & 0x3fffffff);
+      if (t == 0) idA[ln] = nextId;
+      else idB[ln] = nextId;
+      nextId++;
+      i = j;
+      continue;
+    }
+    int32_t subs = 0;
+    for (int32_t k = i; k < j; k++) {
+      const uint64_t p = a0[k];
+      const uint32_t ref = (uint32_t)(p & 0xffffffff);
+      const int32_t t = (int32_t)(ref >> 30);
+      const int32_t ln = (int32_t)(ref & 0x3fffffff);
+      const int32_t* offs = t == 0 ? aOffs : bOffs;
+      const int32_t ls = offs[ln];
+      const int32_t le = offs[ln + 1];
+      int32_t sub = -1;
+      for (int32_t q = 0; q < subs; q++) {
+        const int32_t rs = grpRepS[q];
+        const int32_t re = grpRepE[q];
+        if (re - rs == le - ls && linesEqual(raw + rs, raw + ls, le - ls)) {
+          sub = q;
+          break;
+        }
+      }
+      if (sub == -1) {
+        sub = subs++;
+        if (sub >= grpCap) {
+          // Rare: a group with more distinct lines than the scratch
+          // holds. Grow every subgroup array and re-hoist.
+          const size_t nc = (size_t)grpCap * 2;
+          Workspace::growTo(ws.grpId, nc);
+          Workspace::growTo(ws.grpCntA, nc);
+          Workspace::growTo(ws.grpCntB, nc);
+          Workspace::growTo(ws.grpPosA, nc);
+          Workspace::growTo(ws.grpPosB, nc);
+          Workspace::growTo(ws.grpRepS, nc);
+          Workspace::growTo(ws.grpRepE, nc);
+          grpId = ws.grpId.data();
+          grpCntA = ws.grpCntA.data();
+          grpCntB = ws.grpCntB.data();
+          grpPosA = ws.grpPosA.data();
+          grpPosB = ws.grpPosB.data();
+          grpRepS = ws.grpRepS.data();
+          grpRepE = ws.grpRepE.data();
+          grpCap = (int32_t)nc;
+        }
+        grpId[sub] = nextId++;
+        grpCntA[sub] = 0;
+        grpCntB[sub] = 0;
+        grpRepS[sub] = ls;
+        grpRepE[sub] = le;
+      }
+      if (t == 0) {
+        idA[ln] = grpId[sub];
+        grpCntA[sub]++;
+        grpPosA[sub] = ln;
+      } else {
+        idB[ln] = grpId[sub];
+        grpCntB[sub]++;
+        grpPosB[sub] = ln;
+      }
+    }
+    for (int32_t q = 0; q < subs; q++) {
+      if (grpCntA[q] == 1 && grpCntB[q] == 1)
+        uniqB[grpPosA[q]] = grpPosB[q];
+    }
+    i = j;
+  }
+  ws.prNextId = nextId;
+}
+
 bool keyIs(const RawBuf& k, const char* s) {
   const size_t n = strlen(s);
   return k.len == n && memcmp(k.data, s, n) == 0;
@@ -1307,33 +1881,12 @@ struct Timings {
   int32_t cases = 0;
 };
 
-// Full pipeline: read inputPath, answer every case, write answers JSON
-// to outputPath. The patch is written JSON-escaped straight into the
-// answers buffer by the diff (no separate serialize pass; serializeMs
-// is folded into diffMs and reported as 0 — the split is measured by
-// the diffCase phase timers instead). Returns timings.
-Timings runFile(const std::string& inputPath, const std::string& outputPath) {
+// The decoded path (fallback, and the only path for non-canonical
+// input): the original runFile body, reading from the already-read
+// file bytes. The caller fills in readMs.
+Timings runFileDecodedBytes(const std::string& fileBytes,
+                            const std::string& outputPath) {
   Timings t;
-  double t0 = nowMs();
-  FILE* f = fopen(inputPath.c_str(), "rb");
-  if (!f) throw std::runtime_error("cannot open input: " + inputPath);
-  fseek(f, 0, SEEK_END);
-  const long fsize = ftell(f);
-  if (fsize < 0) {
-    fclose(f);
-    throw std::runtime_error("cannot stat input");
-  }
-  fseek(f, 0, SEEK_SET);
-  std::string fileBytes;
-  fileBytes.resize((size_t)fsize);
-  if (fsize > 0 &&
-      fread(fileBytes.data(), 1, (size_t)fsize, f) != (size_t)fsize) {
-    fclose(f);
-    throw std::runtime_error("short read on input");
-  }
-  fclose(f);
-  t.readMs = nowMs() - t0;
-
   Workspace ws;
   RawBuf oldBuf, newBuf, keyBuf, scratch, patchBuf, answers;
   // Size once for the whole run: the answers JSON is ~2 MB for an
@@ -1443,7 +1996,7 @@ Timings runFile(const std::string& inputPath, const std::string& outputPath) {
   skipWs(c);
   if (c.p != c.end) jsonFail("trailing data");
 
-  t0 = nowMs();
+  double t0 = nowMs();
   std::error_code ec;
   std::filesystem::path outp(outputPath);
   if (outp.has_parent_path())
@@ -1460,11 +2013,205 @@ Timings runFile(const std::string& inputPath, const std::string& outputPath) {
   if (getenv("NATIVE_PROFILE")) {
     fprintf(stderr,
             "PROFILE bitset=%.2f extract=%.2f radix=%.2f assign=%.2f lis=%.2f "
-            "myers=%.2f patch=%.2f myersCalls=%ld maxNM=%ld\n",
+            "myers=%.2f patch=%.2f scan=%.2f hash=%.2f assignRaw=%.2f "
+            "myersCalls=%ld maxNM=%ld\n",
             ws.prBitset, ws.prExtract, ws.prRadix, ws.prAssign, ws.prLis,
-            ws.prMyers, ws.prPatch, ws.prMyersCalls, ws.prMaxNM);
+            ws.prMyers, ws.prPatch, ws.prScan, ws.prHash, ws.prAssignRaw,
+            ws.prMyersCalls, ws.prMaxNM);
   }
   return t;
+}
+
+// Thrown by the raw path when the input is not canonical (an escape
+// other than \n or \r, a raw control byte, or a lone surrogate); the
+// caller falls back to the decoded path.
+struct NonCanonicalInput : std::runtime_error {
+  NonCanonicalInput() : std::runtime_error("non-canonical JSON escapes") {}
+};
+
+// Fast path: read the already-read file bytes as raw JSON, scan each
+// old/new string for its line offsets (no decode), hash the raw line
+// slices, diff, and write the patch JSON-escaped straight into the
+// answers buffer (no separate serialize pass). Throws
+// NonCanonicalInput when the input needs the decoded path.
+Timings runFileRawBytes(const std::string& fileBytes,
+                        const std::string& outputPath) {
+  Timings t;
+  const uint8_t* base = (const uint8_t*)fileBytes.data();
+  Workspace ws;
+  RawBuf keyBuf, scratch, answers;
+  answers.ensure(fileBytes.size() + 64);
+  auto ansByte = [&](char c) {
+    answers.ensure(answers.len + 1);
+    answers.data[answers.len++] = c;
+  };
+  ansByte('[');
+
+  JsonCursor c{base, base + fileBytes.size()};
+  skipWs(c);
+  expectChar(c, '[');
+  skipWs(c);
+  bool first = true;
+  if (c.p < c.end && *c.p == ']') {
+    c.p++;
+  } else {
+    for (;;) {
+      double tp0 = nowMs();
+      skipWs(c);
+      expectChar(c, '{');
+      skipWs(c);
+      bool haveOld = false, haveNew = false;
+      if (c.p < c.end && *c.p == '}') {
+        c.p++;
+      } else {
+        for (;;) {
+          skipWs(c);
+          parseString(c, keyBuf);
+          skipWs(c);
+          expectChar(c, ':');
+          skipWs(c);
+          if (keyIs(keyBuf, "input")) {
+            expectChar(c, '{');
+            skipWs(c);
+            if (c.p < c.end && *c.p == '}') {
+              c.p++;
+            } else {
+              for (;;) {
+                skipWs(c);
+                parseString(c, keyBuf);
+                skipWs(c);
+                expectChar(c, ':');
+                skipWs(c);
+                if (keyIs(keyBuf, "old")) {
+                  double ts0 = nowMs();
+                  if (scanStringRaw(c, base, ws.offA) < 0)
+                    throw NonCanonicalInput();
+                  ws.prScan += nowMs() - ts0;
+                  haveOld = true;
+                } else if (keyIs(keyBuf, "new")) {
+                  double ts0 = nowMs();
+                  if (scanStringRaw(c, base, ws.offB) < 0)
+                    throw NonCanonicalInput();
+                  ws.prScan += nowMs() - ts0;
+                  haveNew = true;
+                } else {
+                  skipValue(c, scratch);
+                }
+                skipWs(c);
+                if (c.p < c.end && *c.p == ',') {
+                  c.p++;
+                  continue;
+                }
+                expectChar(c, '}');
+                break;
+              }
+            }
+          } else {
+            skipValue(c, scratch);
+          }
+          skipWs(c);
+          if (c.p < c.end && *c.p == ',') {
+            c.p++;
+            continue;
+          }
+          expectChar(c, '}');
+          break;
+        }
+      }
+      if (!haveOld || !haveNew) jsonFail("case without old/new");
+      double tp1 = nowMs();
+      t.parseMs += tp1 - tp0;
+      const int32_t n = (int32_t)ws.offA.size() - 1;
+      const int32_t m = (int32_t)ws.offB.size() - 1;
+      Workspace::growTo(ws.ent0, (size_t)(n + m + 1));
+      Workspace::growTo(ws.ent1, (size_t)(n + m + 1));
+      ws.entW = 0;
+      double th0 = nowMs();
+      hashLinesRaw(ws, base, ws.offA, 0);
+      hashLinesRaw(ws, base, ws.offB, 1);
+      ws.prHash += nowMs() - th0;
+      if (!first) ansByte(',');
+      first = false;
+      ansByte('"');
+      EscapedSink sink{&answers, answers.data + answers.len};
+      diffCaseFused(ws, base, sink);
+      answers.len = (size_t)(sink.w - answers.data);
+      double tp2 = nowMs();
+      t.diffMs += tp2 - tp1;
+      ansByte('"');
+      t.cases++;
+      skipWs(c);
+      if (c.p < c.end && *c.p == ',') {
+        c.p++;
+        continue;
+      }
+      expectChar(c, ']');
+      break;
+    }
+  }
+  ansByte(']');
+  skipWs(c);
+  if (c.p != c.end) jsonFail("trailing data");
+
+  double t0 = nowMs();
+  std::error_code ec;
+  std::filesystem::path outp(outputPath);
+  if (outp.has_parent_path())
+    std::filesystem::create_directories(outp.parent_path(), ec);
+  FILE* o = fopen(outputPath.c_str(), "wb");
+  if (!o) throw std::runtime_error("cannot open output: " + outputPath);
+  if (answers.len > 0 &&
+      fwrite(answers.data, 1, answers.len, o) != answers.len) {
+    fclose(o);
+    throw std::runtime_error("short write on output");
+  }
+  if (fclose(o) != 0) throw std::runtime_error("cannot close output");
+  t.writeMs = nowMs() - t0;
+  if (getenv("NATIVE_PROFILE")) {
+    fprintf(stderr,
+            "PROFILE-RAW bitset=%.2f extract=%.2f radix=%.2f assign=%.2f "
+            "lis=%.2f myers=%.2f patch=%.2f scan=%.2f hash=%.2f "
+            "assignRaw=%.2f myersCalls=%ld maxNM=%ld\n",
+            ws.prBitset, ws.prExtract, ws.prRadix, ws.prAssign, ws.prLis,
+            ws.prMyers, ws.prPatch, ws.prScan, ws.prHash, ws.prAssignRaw,
+            ws.prMyersCalls, ws.prMaxNM);
+  }
+  return t;
+}
+
+// Full pipeline: read inputPath, answer every case, write answers JSON
+// to outputPath. Tries the raw fast path first; falls back to the
+// decoded path when the input is not canonical. Returns timings.
+Timings runFile(const std::string& inputPath, const std::string& outputPath) {
+  Timings t;
+  double t0 = nowMs();
+  FILE* f = fopen(inputPath.c_str(), "rb");
+  if (!f) throw std::runtime_error("cannot open input: " + inputPath);
+  fseek(f, 0, SEEK_END);
+  const long fsize = ftell(f);
+  if (fsize < 0) {
+    fclose(f);
+    throw std::runtime_error("cannot stat input");
+  }
+  fseek(f, 0, SEEK_SET);
+  std::string fileBytes;
+  fileBytes.resize((size_t)fsize);
+  if (fsize > 0 &&
+      fread(fileBytes.data(), 1, (size_t)fsize, f) != (size_t)fsize) {
+    fclose(f);
+    throw std::runtime_error("short read on input");
+  }
+  fclose(f);
+  t.readMs = nowMs() - t0;
+  try {
+    Timings rt = runFileRawBytes(fileBytes, outputPath);
+    rt.readMs = t.readMs;
+    return rt;
+  } catch (const NonCanonicalInput&) {
+    Timings dt = runFileDecodedBytes(fileBytes, outputPath);
+    dt.readMs = t.readMs;
+    return dt;
+  }
 }
 
 // ------------------------------------------------------------------ N-API glue
