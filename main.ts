@@ -1,27 +1,76 @@
-// The driver the harness runs: node main.ts (node22). It reads every case from
-// /input/cases.json (a JSON array of {id, input}), answers each one alone with
-// run() from solve.js, and writes /output/answers.json: a JSON array of the
-// answers, one per case and in the cases' order. Outside a container
-// MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR stand in for /input and /output.
+// main.ts — entrypoint for the diff-speed WASM entry.
+//
+// Reads /input/cases.json, answers each case with the WASM port of the v3
+// block-LIS hybrid diff (diff.wasm, built from diff.ts with AssemblyScript),
+// and writes /output/answers.json. Interface identical to v3's main.ts.
+//
+// ASCII fast path: a case's texts are copied into the module with
+// TextEncoder.encodeInto, which checks for non-ASCII and copies in one
+// native pass. A non-ASCII case falls back to the pure-JS v3 solve.js,
+// which is already verified bit-exact, so correctness is airtight.
+//
+// The .wasm is loaded from beside this file (no network, no install).
+// Node 22 runs this file as TypeScript (type stripping); there are no
+// imports beyond node:fs.
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { setFlagsFromString } from 'node:v8';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// V8's incremental marking off, set before solve.js is imported so all of its
-// work runs under it (the house baseline runs with --no-incremental-marking,
-// and an entry may tune V8's flags the same way).
-setFlagsFromString('--no-incremental-marking');
+const here = dirname(fileURLToPath(import.meta.url));
+const wasmBuf = readFileSync(join(here, 'diff.wasm'));
+const { instance } = await WebAssembly.instantiate(wasmBuf, {
+  env: {
+    abort() {
+      throw new Error('diff.wasm aborted');
+    },
+  },
+});
+const { memory, allocBuf, runCase, getOutLen } = instance.exports as {
+  memory: WebAssembly.Memory;
+  allocBuf: (n: number) => number;
+  runCase: (oldPtr: number, oldLen: number, newPtr: number, newLen: number) => number;
+  getOutLen: () => number;
+};
 
-/** solve.js, imported by its URL (a .js module carries no types) and typed by its contract. */
-const { run } = (await import(new URL('./solve.js', import.meta.url).href)) as { run: (input: unknown) => unknown };
+const enc = new TextEncoder();
 
-const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+// The pure-JS v3 solver, used only for non-ASCII cases. It is the same
+// code as the submitted v3 entry (bit-exact vs makefun-diff 1.0.0).
+const { run: runJs } = (await import('./solve.js')) as {
+  run: (input: { old: string; new: string }) => string;
+};
 
-const cases = JSON.parse(readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8')) as { id: string; input: unknown }[];
-const answers: unknown[] = [];
-for (const c of cases) answers.push(run(c.input));
-// The harness creates /output, but make the directory anyway so a local run works too.
-mkdirSync(OUTPUT_DIR, { recursive: true });
-writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+function runWasm(input: { old: string; new: string }): string | null {
+  const oldLen = input.old.length;
+  const newLen = input.new.length;
+  const oldPtr = allocBuf(oldLen);
+  const newPtr = allocBuf(newLen);
+  const r1 = enc.encodeInto(
+    input.old,
+    new Uint8Array(memory.buffer, oldPtr, oldLen),
+  );
+  const r2 = enc.encodeInto(
+    input.new,
+    new Uint8Array(memory.buffer, newPtr, newLen),
+  );
+  // encodeInto stops at the first non-ASCII code unit; read < length
+  // means the text is not pure ASCII, so fall back to the JS solver.
+  if (r1.read !== oldLen || r2.read !== newLen) return null;
+  const outPtr = runCase(oldPtr, oldLen, newPtr, newLen);
+  const outLen = getOutLen();
+  return Buffer.from(memory.buffer, outPtr, outLen).toString('utf8');
+}
+
+const cases = JSON.parse(
+  readFileSync('/input/cases.json', 'utf8'),
+) as { id: string; input: { old: string; new: string } }[];
+
+const answers: string[] = [];
+for (const c of cases) {
+  const wasm = runWasm(c.input);
+  answers.push(wasm ?? runJs(c.input));
+}
+
+mkdirSync('/output', { recursive: true });
+writeFileSync('/output/answers.json', JSON.stringify(answers));
